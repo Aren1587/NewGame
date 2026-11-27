@@ -1,44 +1,86 @@
-﻿#include "../Utility/AsoUtility.h"
+﻿#include <algorithm>
+#include "../Application.h"
+#include "../Utility/AsoUtility.h"
 #include "../Manager/SceneManager.h"
 #include "../Manager/InputManager.h"
-#include "../Object/Stage.h"
-#include "../Object/Enemy.h"
 #include "../Manager/Camera.h"
 #include "../Manager/Light.h"
+#include "../Object/Stage.h"
+#include "../Object/Enemy.h"
 #include "PauseMenu.h"
 #include "GameScene.h"
-#include <algorithm>
 
 namespace
 {
+	// 足音の初期音量
 	constexpr int INIT_VOLUME = 200;
+	// 最大音量
+	constexpr int MAX_VOLUME = 255;
+	// 音が聞こえる最大距離
+	constexpr float MAX_SOUND_DISTANCE = 2000.0f;
 
-	constexpr float GRAVITY = 0.08f;
-	constexpr float CIRCLE_RADIUS = 80.0f;
+	// 球の半径
+	constexpr float BALL_RADIUS = 80.0f;
+	// 球の速度
+	constexpr float BALL_SPEED = 20.0f;
+	// 球にかかる重力
+	constexpr float BALL_GRAVITY = 0.08f;
+	// ゲーム開始時の球の縦方向の速度
+	constexpr float BALL_INIT_FALL_SPEED = 20.0f;
+	// カメラの縦の角度を発射方向に反映する割合
+	constexpr float THROW_PITCH_RATE = 0.5f;
+	// 着弾後の FarClip
+	constexpr float LANDED_FAR_CLIP = 1800.0f;
 
-	constexpr float MAX_DISTANCE = 1000.0f;
+	// カメラから足元までの高さ
+	constexpr float PLAYER_EYE_HEIGHT = 300.0f;
+	// プレイヤーの当たり判定の半径
+	constexpr float PLAYER_HIT_RADIUS = 100.0f;
+	// 敵の当たり判定の半径
+	constexpr float ENEMY_HIT_RADIUS = 100.0f;
 
-	constexpr float INIT_POW = 20.0f;
+	// モデルと球が当たっているか
+	bool IsHitModel(int modelId, const VECTOR& pos, float radius)
+	{
+		auto info = MV1CollCheck_Sphere(modelId, -1, pos, radius);
+		const bool isHit = info.HitNum > 0;
 
-	constexpr float MOVE_SPEED = 20.0f;
+		// 当たり判定結果ポリゴン配列の後始末をする
+		MV1CollResultPolyDimTerminate(info);
+
+		return isHit;
+	}
+
+	// 鳴っていなければ再生する
+	void PlayIfStopped(int soundId)
+	{
+		if (!CheckSoundMem(soundId))
+		{
+			PlaySoundMem(soundId, DX_PLAYTYPE_BACK);
+		}
+	}
+
+	// 停止して解放する
+	void StopAndDeleteSound(int soundId)
+	{
+		StopSoundMem(soundId);
+		DeleteSoundMem(soundId);
+	}
 }
 
 GameScene::GameScene(void)
 	:
 	stage_(nullptr),
 	enemy_(nullptr),
-	circlePos_({}),
-	pow_(INIT_POW),
-	lightPow_(0.0f),
-	isCollision_(false),
-	moveDir_({}),
-	movePow_({}),
-	isShooting_(false),
-	seId_(-1),
+	ballPos_({}),
+	ballDir_({}),
+	ballFallSpeed_(BALL_INIT_FALL_SPEED),
+	isBallFlying_(false),
+	isBallLanded_(false),
+	throwStartPos_({}),
+	landSeId_(-1),
 	footSeId_(-1),
-	enemyFootSeId_(-1),
-	startPos_({}),
-	isMove_(false)
+	enemyFootSeId_(-1)
 {
 }
 
@@ -57,11 +99,7 @@ void GameScene::Init(void)
 	// カメラをフリーモードにする
 	SceneManager::GetInstance().GetCamera()->ChangeMode(Camera::MODE::FREE);
 
-	lightPow_ = 0.001f;
-
-	seId_ = LoadSoundMem((Application::PATH_SE + "Aura.mp3").c_str());
-
-	rePress = newPress = 0;
+	landSeId_ = LoadSoundMem((Application::PATH_SE + "Aura.mp3").c_str());
 
 	footSeId_ = LoadSoundMem((Application::PATH_SE + "FootStep.mp3").c_str());
 	ChangeVolumeSoundMem(INIT_VOLUME, footSeId_);
@@ -69,263 +107,197 @@ void GameScene::Init(void)
 	enemyFootSeId_ = LoadSoundMem((Application::PATH_SE + "EnemyFootStep.mp3").c_str());
 	ChangeVolumeSoundMem(INIT_VOLUME, enemyFootSeId_);
 
+	// ポーズメニューの状態
+	rePress = newPress = 0;
 	state_ = PauseMenu::MENU_STATE::MAIN;
 }
 
 void GameScene::Update(void)
 {
-	auto& ins = InputManager::GetInstance();
-
-	// 接続されているゲームパッド１の情報を取得
-	InputManager::JOYPAD_IN_STATE padState =
-		ins.GetJPadInputState(InputManager::JOYPAD_NO::PAD1);
-
-	if (SceneManager::GetInstance().GetCamera()->GetIsMove())
-	{
-		// 足音ループ
-		if (!CheckSoundMem(footSeId_))
-		{
-			PlaySoundMem(footSeId_, DX_PLAYTYPE_BACK);
-		}
-	}
-	else if(CheckSoundMem(footSeId_))
-	{
-		if (!CheckSoundMem(footSeId_))
-		{
-			StopSoundMem(footSeId_);
-		}
-	}
+	UpdatePlayerFootStep();
 
 	stage_->Update();
 	enemy_->Update();
 
-	// 距離に応じて音量を調整
-	DistanceSoundVolume(SceneManager::GetInstance().GetCamera()->GetPos(), enemy_->GetPos(), enemyFootSeId_);
+	UpdateEnemyFootStep();
 
-	// 足音ループ
-	if (!CheckSoundMem(enemyFootSeId_))
+	if (!isBallFlying_ && IsThrowInput())
 	{
-		PlaySoundMem(enemyFootSeId_, DX_PLAYTYPE_BACK);
+		ThrowBall();
 	}
 
-	// 発射キー
-	if ((CheckHitKey(KEY_INPUT_SPACE) || ins.IsPadBtnNew(InputManager::JOYPAD_NO::PAD1, InputManager::JOYPAD_BTN::DOWN))
-		&& !isMove_)
+	if (isBallFlying_)
 	{
-		auto cameraPos = SceneManager::GetInstance().GetCamera()->GetPos();
-		auto cameraAngle = SceneManager::GetInstance().GetCamera()->GetAngle();
-
-		isCollision_ = false;
-		isShooting_ = true;
-		startPos_ = cameraPos;
-
-		MATRIX mat = MGetIdent();
-
-		mat = MGetIdent();
-		mat = MMult(mat, MGetRotX(cameraAngle.x * 0.5f));
-		mat = MMult(mat, MGetRotY(cameraAngle.y));
-		moveDir_ = VTransform({ 0.0f,0.0f,1.0f }, mat);
-
-		circlePos_ = VAdd(cameraPos, moveDir_);
-
-		pow_ = 0.0f;
+		// 投げた位置から今の球までの距離を FarClip に設定
+		const float dist = VSize(VSub(ballPos_, throwStartPos_));
+		SceneManager::GetInstance().GetCamera()->SetFarClip(dist);
 	}
 
-	lightPow_ -= 0.001f * SceneManager::GetInstance().GetDeltaTime();
-
-	if (isMove_)
-	{
-		auto& camera = SceneManager::GetInstance().GetCamera();
-
-		// 投げた位置から今の球までの距離を算出
-		float dist = VSize(VSub(circlePos_, startPos_));
-
-		// FarClipを距離に応じて設定（最小値を確保）
-		camera->SetFarClip(dist);
-	}
-
-	Collision();
-	CollisionCamera();
+	UpdateBall();
+	MovePlayer();
 }
 
 void GameScene::Draw(void)
 {
 	stage_->Draw();
 
-	if(isMove_)
-	{
-		// ライトを一時的に無効化
-		SetUseLighting(FALSE);
-		// 球を描画（常に明るく見える）
-		//DrawSphere3D(circlePos_, CIRCLE_RADIUS, 10, 0xff0000, 0xffffff, TRUE);
-		// ライトを元に戻す
-		SetUseLighting(TRUE);
-	}
-	auto cameraPos = SceneManager::GetInstance().GetCamera()->GetPos();
 #ifdef _DEBUG
+	const VECTOR cameraPos = SceneManager::GetInstance().GetCamera()->GetPos();
+
 	DrawFormatString(
 		0, 40, 0xFFFFFF, "球座標：(%.2f, %.2f, %.2f)",
-		circlePos_.x, circlePos_.y, circlePos_.z);
+		ballPos_.x, ballPos_.y, ballPos_.z);
 
 	DrawFormatString(
 		0, 80, 0xFFFFFF, "カメラ座標：(%.2f, %.2f, %.2f)",
 		cameraPos.x, cameraPos.y, cameraPos.z);
 #endif // DEBUG
 
-	auto ePos = enemy_->GetPos();
-	VECTOR diff = VSub(ePos, cameraPos);
-
 	enemy_->Draw();
 	SetUseZBuffer3D(TRUE);
 
 	pauseMenu_->Draw();
-
-	auto iu = ConvWorldPosToScreenPos(circlePos_);
 }
 
 void GameScene::Release(void)
 {
-	StopSoundMem(seId_);
-	DeleteSoundMem(seId_);
-
-	StopSoundMem(footSeId_);
-	DeleteSoundMem(footSeId_);
-
-	StopSoundMem(enemyFootSeId_);
-	DeleteSoundMem(enemyFootSeId_);
+	StopAndDeleteSound(landSeId_);
+	StopAndDeleteSound(footSeId_);
+	StopAndDeleteSound(enemyFootSeId_);
 }
 
-bool GameScene::CollisionCamera(void)
+void GameScene::UpdatePlayerFootStep(void)
+{
+	// 移動中は足音をループ(止まった後は最後まで鳴らす)
+	if (SceneManager::GetInstance().GetCamera()->GetIsMove())
+	{
+		PlayIfStopped(footSeId_);
+	}
+}
+
+void GameScene::UpdateEnemyFootStep(void)
+{
+	// 距離に応じて音量を調整
+	SetVolumeByDistance(
+		SceneManager::GetInstance().GetCamera()->GetPos(), enemy_->GetPos(), enemyFootSeId_);
+
+	// 足音ループ
+	PlayIfStopped(enemyFootSeId_);
+}
+
+bool GameScene::IsThrowInput(void) const
+{
+	return CheckHitKey(KEY_INPUT_SPACE)
+		|| InputManager::GetInstance().IsPadBtnNew(
+			InputManager::JOYPAD_NO::PAD1, InputManager::JOYPAD_BTN::DOWN);
+}
+
+void GameScene::ThrowBall(void)
+{
+	const VECTOR cameraPos = SceneManager::GetInstance().GetCamera()->GetPos();
+	const VECTOR cameraAngle = SceneManager::GetInstance().GetCamera()->GetAngle();
+
+	// カメラの向きから発射方向を求める
+	MATRIX mat = MGetIdent();
+	mat = MMult(mat, MGetRotX(cameraAngle.x * THROW_PITCH_RATE));
+	mat = MMult(mat, MGetRotY(cameraAngle.y));
+	ballDir_ = VTransform({ 0.0f, 0.0f, 1.0f }, mat);
+
+	ballPos_ = VAdd(cameraPos, ballDir_);
+	ballFallSpeed_ = 0.0f;
+	throwStartPos_ = cameraPos;
+	isBallLanded_ = false;
+}
+
+void GameScene::UpdateBall(void)
+{
+	// 敵に当たったらゲームオーバー(球は更新しない)
+	if (IsPlayerHitEnemy())
+	{
+		SceneManager::GetInstance().ChangeScene(SceneManager::SCENE_ID::GAMEOVER);
+		return;
+	}
+
+	if (!IsBallHitStage())
+	{
+		MoveBall();
+	}
+	else if (!isBallLanded_)
+	{
+		LandBall();
+	}
+}
+
+void GameScene::MoveBall(void)
+{
+	const float dt = SceneManager::GetInstance().GetDeltaTime();
+
+	ballPos_ = VAdd(ballPos_, VScale(ballDir_, BALL_SPEED * dt));
+
+	ballFallSpeed_ -= BALL_GRAVITY * dt;
+	ballPos_.y += ballFallSpeed_ * dt;
+
+	// 地面より下に落ちたら次の球を投げられる
+	isBallFlying_ = ballPos_.y >= 0.0f;
+}
+
+void GameScene::LandBall(void)
+{
+	// 着弾点から光を広げ、敵を向かわせる
+	stage_->StartLight(ballPos_);
+	enemy_->StartLight(ballPos_);
+	enemy_->SetTargetPos(ballPos_);
+	SceneManager::GetInstance().GetLight().IsPointLightPow(ballPos_);
+	SceneManager::GetInstance().GetCamera()->SetFarClip(LANDED_FAR_CLIP);
+
+	isBallLanded_ = true;
+	isBallFlying_ = false;
+
+	// 距離に応じた音量で着弾音を鳴らす
+	SetVolumeByDistance(
+		SceneManager::GetInstance().GetCamera()->GetPos(), ballPos_, landSeId_);
+	PlaySoundMem(landSeId_, DX_PLAYTYPE_BACK);
+}
+
+void GameScene::MovePlayer(void)
 {
 	auto& camera = SceneManager::GetInstance().GetCamera();
 
-	// Camera の次の座標を取得
-	VECTOR nextPos = camera->Move();
+	// カメラの次の座標を取得
+	const VECTOR nextPos = camera->Move();
 
-	// 衝突判定
-	int stageModelId = stage_->GetGoalModelId();
-	auto info = MV1CollCheck_Sphere(stageModelId, -1, nextPos, camera->CAMERA_RADIUS);
-	if (info.HitNum != 0)
+	// ゴールに触れたらクリア
+	if (IsHitModel(stage_->GetGoalModelId(), nextPos, camera->CAMERA_RADIUS))
 	{
-		// 衝突なし → 座標を確定
 		SceneManager::GetInstance().ChangeScene(SceneManager::SCENE_ID::CLEAR);
-		return true;
+		return;
 	}
 
-	stageModelId = stage_->GetModelId();
-	info = MV1CollCheck_Sphere(stageModelId, -1, nextPos, camera->CAMERA_RADIUS);
-
-	if (info.HitNum == 0)
+	// 壁に当たらなければ座標を確定
+	if (!IsHitModel(stage_->GetModelId(), nextPos, camera->CAMERA_RADIUS))
 	{
-		// 衝突なし → 座標を確定
 		camera->ApplyMove(nextPos);
-		return true;
-	}
-	else
-	{
-		// 衝突あり → 更新なし
-	}
-
-	return false;
-}
-
-void GameScene::Collision(void)
-{
-	bool isEnemyHit = EnemyCollision();
-	if (isEnemyHit) return;
-
-	bool isStageCollision = StageCollision();
-	if (isStageCollision)
-	{
-		if (!isCollision_)
-		{
-			CircleCollisionSet();
-		}
-	}
-	else
-	{
-		CircleMove();
 	}
 }
 
-bool GameScene::StageCollision(void)
+bool GameScene::IsBallHitStage(void) const
 {
-	// ステージモデルID
-	int stageModelId = stage_->GetModelId();
-
-	auto info = MV1CollCheck_Sphere(
-		stageModelId, -1, circlePos_, CIRCLE_RADIUS);
-
-	if (info.HitNum > 0)
-	{
-		// 当たり判定結果ポリゴン配列の後始末をする
-		MV1CollResultPolyDimTerminate(info);
-		return true;
-	}
-
-	return false;
+	return IsHitModel(stage_->GetModelId(), ballPos_, BALL_RADIUS);
 }
 
-bool GameScene::EnemyCollision(void)
+bool GameScene::IsPlayerHitEnemy(void) const
 {
-	auto cPos = SceneManager::GetInstance().GetCamera()->GetPos();
-	cPos.y -= 300.0f;
+	VECTOR playerPos = SceneManager::GetInstance().GetCamera()->GetPos();
+	playerPos.y -= PLAYER_EYE_HEIGHT;
 
-	if (AsoUtility::IsHitSpheres(cPos, 100.0f, enemy_->GetPos(), 100.0f))
-	{
-		SceneManager::GetInstance().ChangeScene(SceneManager::SCENE_ID::GAMEOVER);
-		return true;
-	}
-
-	return false;
+	return AsoUtility::IsHitSpheres(
+		playerPos, PLAYER_HIT_RADIUS, enemy_->GetPos(), ENEMY_HIT_RADIUS);
 }
 
-void GameScene::CircleCollisionSet(void)
+void GameScene::SetVolumeByDistance(const VECTOR& listenerPos, const VECTOR& soundPos, int soundId) const
 {
-	// 接地
-	//sceneMana.SetPointLightPos(circlePos_);
-	stage_->StartLight(circlePos_);
-	enemy_->StartLight(circlePos_);
-	SceneManager::GetInstance().GetLight().IsPointLightPow(circlePos_);
-	enemy_->SetTargetPos(circlePos_);
-	isCollision_ = true;
-	SceneManager::GetInstance().GetCamera()->SetFarClip(1800.0f);
-	isMove_ = false;
+	const float distance = VSize(VSub(listenerPos, soundPos));
+	const float rate = std::clamp(1.0f - (distance / MAX_SOUND_DISTANCE), 0.0f, 1.0f);
 
-	// 距離に応じた音量調整
-	DistanceSoundVolume(SceneManager::GetInstance().GetCamera()->GetPos(), circlePos_, seId_);
-	PlaySoundMem(seId_, DX_PLAYTYPE_BACK);
-}
-
-void GameScene::DistanceSoundVolume(const VECTOR& soundPos, const VECTOR& soundPos2, int soundId)
-{
-	// 距離に応じた音量調整
-	float distance = VSize(VSub(soundPos, soundPos2));
-
-	const float MAX_DISTANCE = 2000.0f; // 聞こえる最大距離
-	const int MAX_VOLUME = 255;
-	const int MIN_VOLUME = 0;
-
-	float t = 1.0f - (distance / MAX_DISTANCE);
-	t = std::clamp(t, 0.0f, 1.0f);
-	int volume = static_cast<int>(t * MAX_VOLUME);
-
-	ChangeVolumeSoundMem(volume, soundId);
-}
-
-void GameScene::CircleMove(void)
-{
-	circlePos_ = VAdd(circlePos_, VScale(moveDir_, MOVE_SPEED * SceneManager::GetInstance().GetDeltaTime()));
-
-	circlePos_.x += movePow_.x * SceneManager::GetInstance().GetDeltaTime();
-	pow_ -= GRAVITY * SceneManager::GetInstance().GetDeltaTime();
-
-	circlePos_.y += pow_ * SceneManager::GetInstance().GetDeltaTime();
-
-	isMove_ = true;
-
-	if (circlePos_.y < 0)
-	{
-		isMove_ = false;
-	}
+	ChangeVolumeSoundMem(static_cast<int>(rate * MAX_VOLUME), soundId);
 }

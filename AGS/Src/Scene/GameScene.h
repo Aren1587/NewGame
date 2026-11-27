@@ -1,10 +1,8 @@
 ﻿#pragma once
 #include <DxLib.h>
 #include <memory>
-#include "../Application.h"
 #include "SceneBase.h"
 
-class SceneManager;
 class Stage;
 class Enemy;
 
@@ -22,45 +20,53 @@ public:
 	void Draw(void) override;
 	void Release(void) override;
 
-	bool CollisionCamera(void);
-
 private:
-	// ステージインスタンス
+	// ステージ
 	std::unique_ptr<Stage> stage_;
-
+	// 敵
 	std::unique_ptr<Enemy> enemy_;
 
-	VECTOR circlePos_;
-	float pow_;
+	// 球の座標
+	VECTOR ballPos_;
+	// 球の発射方向
+	VECTOR ballDir_;
+	// 球の縦方向の速度
+	float ballFallSpeed_;
+	// 球が飛んでいる間は true(次の球を投げられない)
+	bool isBallFlying_;
+	// 球がステージに着弾済みか
+	bool isBallLanded_;
+	// 発射開始位置
+	VECTOR throwStartPos_;
 
-	float lightPow_;
-
-	bool isCollision_;
-
-	// 移動方向
-	VECTOR moveDir_;
-
-	VECTOR movePow_;
-
-	bool isShooting_;
-
-	int seId_;
+	// 効果音
+	int landSeId_;
 	int footSeId_;
 	int enemyFootSeId_;
 
-	VECTOR startPos_;	// 発射開始位置
-	bool isMove_;
+	// 足音の更新
+	void UpdatePlayerFootStep(void);
+	void UpdateEnemyFootStep(void);
 
-	// 当たり判定
-	void Collision(void);
+	// 球の発射
+	bool IsThrowInput(void) const;
+	void ThrowBall(void);
 
-	// 自身とステージの当たり判定
-	bool StageCollision(void);
-	// 自身と敵の当たり判定
-	bool EnemyCollision(void);
+	// 球の更新(敵との接触判定もここで行う)
+	void UpdateBall(void);
+	// 球の移動
+	void MoveBall(void);
+	// 球の着弾
+	void LandBall(void);
 
-	void CircleCollisionSet(void);
-	void CircleMove(void);
-	
-	void DistanceSoundVolume(const VECTOR& soundPos, const VECTOR& soundPos2, int soundId);
+	// プレイヤーの移動と、ゴール・壁との当たり判定
+	void MovePlayer(void);
+
+	// 球とステージの当たり判定
+	bool IsBallHitStage(void) const;
+	// プレイヤーと敵の当たり判定
+	bool IsPlayerHitEnemy(void) const;
+
+	// 距離に応じた音量調整
+	void SetVolumeByDistance(const VECTOR& listenerPos, const VECTOR& soundPos, int soundId) const;
 };
